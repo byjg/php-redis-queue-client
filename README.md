@@ -6,7 +6,7 @@ tags: [php, queue]
 
 # Redis Queue Client
 
-A simple and efficient abstraction layer for publishing and consuming messages from Redis queues using the [byjg/message-queue-client](https://github.com/byjg/message-queue-client) framework.
+A simple and efficient abstraction layer for publishing and consuming messages from Redis queues using the [byjg/message-queue-client](https://opensource.byjg.com/docs/php/message-queue-client) framework.
 
 [![Sponsor](https://img.shields.io/badge/Sponsor-%23ea4aaa?logo=githubsponsors&logoColor=white&labelColor=0d1117)](https://github.com/sponsors/byjg)
 [![Build Status](https://github.com/byjg/php-redis-queue-client/actions/workflows/phpunit.yml/badge.svg?branch=main)](https://github.com/byjg/php-redis-queue-client/actions/workflows/phpunit.yml)
@@ -18,7 +18,7 @@ A simple and efficient abstraction layer for publishing and consuming messages f
 
 ## Why
 
-This is the Redis connector of [byjg/message-queue-client](https://github.com/byjg/php-message-queue-client).
+This is the Redis connector of [byjg/message-queue-client](https://opensource.byjg.com/docs/php/message-queue-client).
 Your code publishes and consumes through the same `ConnectorInterface` whatever the
 broker, so it does not depend on Redis: switching to another broker, or to the
 in-memory `MockConnector` in tests, means a different connection URI (`redis://…` →

@@ -259,7 +259,12 @@ if ($dlqSize > 100) {
 
 While `consume()` is waiting for a message, a lost connection is handled by the connector: it reconnects
 with a backoff (see [Blocking Behavior](consuming.md#blocking-behavior)) and keeps waiting, without
-throwing.
+throwing. An empty queue is not an error: each `BLMOVE` that times out with nothing to take is
+followed by another one on the same connection.
+
+Configuration errors are thrown instead, because retrying cannot fix them: a wrong password or user
+(`WRONGPASS`, `NOAUTH`, `ERR invalid password` on Redis before 6), a user the ACL does not allow to run
+the command (`NOPERM`), and a host name that does not resolve. `consume()` throws them as `RedisException`.
 
 The same applies to the publish `consume()` does for `Message::NACK` (to the dead letter queue) and
 `Message::REQUEUE`, and to removing the message from the processing list afterwards: instead of
@@ -270,7 +275,8 @@ lost: it is still in the processing list, and the next `consume()` puts it back 
 therefore be processed twice (at-least-once delivery). See
 [Reliable Delivery](consuming.md#reliable-delivery).
 
-A direct call to `publish()` still throws `RedisException` when Redis is unreachable:
+A direct call to `publish()` still throws `RedisException` when Redis is unreachable, or when it does not
+answer within the read timeout (10 seconds):
 
 ```php
 use RedisException;

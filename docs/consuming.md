@@ -223,14 +223,22 @@ Find such lists with `SCAN 0 MATCH <queue>:processing:*` and push their content 
 
 The `consume()` method uses Redis `BLMOVE` (blocking move from the right of the queue to the
 processing list; requires Redis 6.2 or later):
-- It will **block and wait** indefinitely until a message becomes available
-- The timeout is set to 0, meaning it waits forever for the next message
+- It will **block and wait** until a message becomes available, for as long as it takes
+- Each `BLMOVE` waits at most 5 seconds; when it times out with nothing to take, `consume()` simply
+  waits again on the same connection (no reconnect, no backoff)
+- The connection's read timeout is set to 10 seconds (`Redis::OPT_READ_TIMEOUT`), longer than one
+  wait, whatever `default_socket_timeout` is; a server that stops answering fails within it instead
+  of hanging the consumer
 - This is efficient as it doesn't poll the queue constantly
 - The loop continues until you return `Message::EXIT` or the process is terminated
 
 If the connection to Redis is lost while waiting, `consume()` does not throw. It drops the connection and
 reconnects, waiting between attempts with a backoff that starts at 200ms and doubles up to 30 seconds
 (randomised between half the delay and all of it). The backoff resets once a message is received.
+
+A configuration error is not retried: a rejected password or user (`WRONGPASS`, `NOAUTH`, `NOPERM`), or
+a host name that does not resolve, is thrown from `consume()` as a `RedisException`. A server that
+refuses or drops the connection is retried.
 
 The publish done for `Message::NACK` (to the dead letter queue) and `Message::REQUEUE`, and the removal
 from the processing list, are retried the same way if the connection is lost, so the message that was
