@@ -22,6 +22,16 @@ class RedisQueueConnector implements ConnectorInterface
     /** Ceiling for the pause between reconnection attempts, in microseconds. */
     protected const RECONNECT_MAX_DELAY_MICROS = 30_000_000;
 
+    /** How long one BLMOVE waits for a message before returning "nothing yet", in seconds. */
+    protected const BLOCKING_POP_TIMEOUT_SECONDS = 5;
+
+    /**
+     * Added to BLOCKING_POP_TIMEOUT_SECONDS to make the connection's read timeout, in seconds. The
+     * read timeout is set explicitly because default_socket_timeout may be lower than the BLMOVE wait,
+     * which would fail every idle wait with "read error on connection".
+     */
+    protected const READ_TIMEOUT_MARGIN_SECONDS = 5;
+
     #[\Override]
     public static function schema(): array
     {
@@ -56,9 +66,18 @@ class RedisQueueConnector implements ConnectorInterface
             if ($username !== null && $username !== '') {
                 $authCredentials = [$username, $password];
             }
-            $this->redis->auth($authCredentials);
+            // Redis before 6 answers a wrong password with "ERR invalid password", which phpredis
+            // does not throw: auth() just returns false.
+            if ($this->redis->auth($authCredentials) === false) {
+                throw new RedisException((string)$this->redis->getLastError());
+            }
         }
         $this->redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_NONE);
+        // Longer than one BLMOVE wait, so an idle wait never trips it; finite, so no command hangs forever.
+        $this->redis->setOption(
+            Redis::OPT_READ_TIMEOUT,
+            static::BLOCKING_POP_TIMEOUT_SECONDS + static::READ_TIMEOUT_MARGIN_SECONDS
+        );
 
         $this->redis->info('redis_version');
 
@@ -186,9 +205,11 @@ class RedisQueueConnector implements ConnectorInterface
     /**
      * Block until a message arrives, surviving the broker going away.
      *
-     * `blmove` is called with a timeout of 0, so it blocks indefinitely and never returns "nothing
-     * yet". Anything other than a message therefore means the connection is gone — either as a
-     * `false` return or as a thrown `RedisException`, depending on how the failure surfaces.
+     * `blmove` waits at most BLOCKING_POP_TIMEOUT_SECONDS. When it times out with the connection still
+     * up, popBlocking() returns null ("nothing yet") and the pop simply starts again on the same
+     * connection: no disconnect, no backoff. Anything other than a message means the connection
+     * is gone — either as a `false` return or as a thrown `RedisException` — and goes through
+     * retryOnConnectionLoss().
      *
      * Both used to end badly. The `false` branch looped straight back into the pop on the same dead
      * connection, spinning at full CPU for as long as the broker was down; the exception escaped
@@ -201,7 +222,9 @@ class RedisQueueConnector implements ConnectorInterface
     {
         /** @var string */
         return $this->retryOnConnectionLoss(function () use ($pipe, $processing): string {
-            $message = $this->popBlocking($pipe, $processing);
+            do {
+                $message = $this->popBlocking($pipe, $processing);
+            } while ($message === null);
 
             if (is_string($message)) {
                 return $message;
@@ -217,7 +240,9 @@ class RedisQueueConnector implements ConnectorInterface
      * drop the connection, pause with a growing backoff, and try again. The backoff starts over on
      * every call, so it resets after each success.
      *
-     * @throws Exception|Error Anything the operation throws other than a RedisException.
+     * A configuration error (see isConfigurationError()) is thrown instead: retrying cannot fix it.
+     *
+     * @throws Exception|Error Anything the operation throws other than a lost connection.
      */
     protected function retryOnConnectionLoss(Closure $operation): mixed
     {
@@ -226,8 +251,11 @@ class RedisQueueConnector implements ConnectorInterface
         while (true) {
             try {
                 return $operation();
-            } catch (RedisException) {
-                // Handled by the backoff below.
+            } catch (RedisException $ex) {
+                if ($this->isConfigurationError($ex)) {
+                    throw $ex;
+                }
+                // Otherwise handled by the backoff below.
             }
 
             $this->disconnect();
@@ -238,16 +266,38 @@ class RedisQueueConnector implements ConnectorInterface
     }
 
     /**
+     * Errors that come from the configuration, not from a lost connection: a rejected password or
+     * user (WRONGPASS, NOAUTH, ERR AUTH, or auth() returning false on Redis before 6), a user the
+     * ACL does not allow to run a command (NOPERM), and a host name that does not resolve.
+     * phpredis gives them all code 0, so the message is what tells them apart.
+     */
+    protected function isConfigurationError(RedisException $ex): bool
+    {
+        return preg_match('/^(WRONGPASS|NOAUTH|NOPERM|ERR AUTH|ERR invalid password)|getaddrinfo/', $ex->getMessage()) === 1;
+    }
+
+    /**
      * The blocking pop itself: atomically moves the oldest message of the queue into the processing
      * list (BLMOVE, Redis >= 6.2). The driver is re-resolved on every call, so a reconnection
      * performed by the caller actually takes effect rather than reusing a dead handle.
      *
-     * @return mixed The raw blmove reply: the message body on success, false or an exception otherwise.
+     * phpredis answers a BLMOVE timeout with false and leaves the connection connected; a connection
+     * that dies throws instead.
+     *
+     * @return mixed The message body; null when the wait timed out with nothing to take; false or an
+     *               exception when the connection is gone.
      * @throws RedisException
      */
     protected function popBlocking(Pipe $pipe, string $processing): mixed
     {
-        return $this->getDriver()->blmove($pipe->getName(), $processing, 'RIGHT', 'LEFT', 0);
+        $driver = $this->getDriver();
+        $reply = $driver->blmove($pipe->getName(), $processing, 'RIGHT', 'LEFT', static::BLOCKING_POP_TIMEOUT_SECONDS);
+
+        if ($reply === false && $driver->isConnected()) {
+            return null;
+        }
+
+        return $reply;
     }
 
     /**
